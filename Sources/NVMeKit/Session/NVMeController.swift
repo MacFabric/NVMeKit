@@ -183,59 +183,63 @@ public actor NVMeController {
         debugLog?("NVMeController.\(#function) queue=\(kind) \(sqe.logCommandFields)"
                   + " dataBytes=\(data.count) expectedRead=\(expectedRead)")
         var attempt = 0
-        while true {
-            let queue = try await ensureActive(kind)
-            do {
-                let completion = try await withDeadline(policy.taskTimeout) {
-                    try await queue.submitChecked(sqe, data: data, expectedRead: expectedRead, readInto: readInto)
+        // Every way out but success passes the outer catch, so each command's
+        // log ends in `finished` or `failed`, even when recovery, cancellation
+        // or `ensureActive` throws after a `retrying` line.
+        do {
+            while true {
+                let queue = try await ensureActive(kind)
+                do {
+                    let completion = try await withDeadline(policy.taskTimeout) {
+                        try await queue.submitChecked(sqe, data: data, expectedRead: expectedRead, readInto: readInto)
+                    }
+                    debugLog?("NVMeController.\(#function) finished queue=\(kind) attempt=\(attempt + 1)"
+                              + " connection=\(completion.connectionID?.uuidString ?? "-") cid=\(completion.cqe.commandID)"
+                              + " receivedBytes=\(completion.receivedBytes)")
+                    return completion
+                } catch let error as NVMeConnectionError {
+                    try Task.checkCancellation()
+                    guard !loggedOut && attempt < policy.taskRetries else { throw error }
+                    logRetry(attempt: attempt, kind, sqe, error)
+                    attempt += 1
+                    try await recover(after: error, on: queue)
+                } catch BlockDeviceError.nvmeStatus(let sct, let sc, let opcode)
+                    where NVMeStatus(sct: sct, sc: sc) == NVMeQueue.transientTransportError {
+                    // Matched on SCT/SC alone: a controller-sent 22h with DNR set
+                    // is retried too, which is harmless for idempotent block I/O.
+                    try Task.checkCancellation()
+                    let error = BlockDeviceError.nvmeStatus(sct: sct, sc: sc, opcode: opcode)
+                    guard !loggedOut && attempt < policy.taskRetries else { throw error }
+                    logRetry(attempt: attempt, kind, sqe, error)
+                    attempt += 1
+                } catch is DeadlineError {
+                    try Task.checkCancellation()
+                    // The command is still outstanding on that queue, which may
+                    // yet receive data for it. Closed first, and waited for: a
+                    // retry reads into the same buffer, and nothing may still be
+                    // writing there. Recovery would close it anyway.
+                    await queue.close()
+                    // No usable Abort on NVMe-oF: drop the pair rather than let a
+                    // wedge be inherited, and rebuild on the next attempt.
+                    guard !loggedOut && attempt < policy.taskRetries else {
+                        await dropQueues()
+                        throw SessionError.taskTimedOut
+                    }
+                    logRetry(attempt: attempt, kind, sqe, SessionError.taskTimedOut)
+                    attempt += 1
+                    try await recover(after: nil, on: queue)
                 }
-                debugLog?("NVMeController.\(#function) finished queue=\(kind) attempt=\(attempt + 1)"
-                          + " connection=\(completion.connectionID?.uuidString ?? "-") cid=\(completion.cqe.commandID)"
-                          + " receivedBytes=\(completion.receivedBytes)")
-                return completion
-            } catch let error as NVMeConnectionError {
-                try Task.checkCancellation()
-                let willRetry = !loggedOut && attempt < policy.taskRetries
-                debugLog?("NVMeController.\(#function) \(willRetry ? "retrying" : "failed") queue=\(kind) attempt=\(attempt + 1)"
-                          + " \(sqe.logCommandFields) error=\(error)")
-                guard willRetry else { throw error }
-                attempt += 1
-                try await recover(after: error, on: queue)
-            } catch BlockDeviceError.nvmeStatus(let sct, let sc, let opcode)
-                where NVMeStatus(sct: sct, sc: sc) == NVMeQueue.transientTransportError {
-                // Matched on SCT/SC alone: a controller-sent 22h with DNR set
-                // is retried too, which is harmless for idempotent block I/O.
-                try Task.checkCancellation()
-                let error = BlockDeviceError.nvmeStatus(sct: sct, sc: sc, opcode: opcode)
-                let willRetry = !loggedOut && attempt < policy.taskRetries
-                debugLog?("NVMeController.\(#function) \(willRetry ? "retrying" : "failed") queue=\(kind) attempt=\(attempt + 1)"
-                          + " \(sqe.logCommandFields) error=\(error)")
-                guard willRetry else { throw error }
-                attempt += 1
-            } catch is DeadlineError {
-                try Task.checkCancellation()
-                // The command is still outstanding on that queue, which may
-                // yet receive data for it. Closed first, and waited for: a
-                // retry reads into the same buffer, and nothing may still be
-                // writing there. Recovery would close it anyway.
-                await queue.close()
-                // No usable Abort on NVMe-oF: drop the pair rather than let a
-                // wedge be inherited, and rebuild on the next attempt.
-                let willRetry = !loggedOut && attempt < policy.taskRetries
-                debugLog?("NVMeController.\(#function) \(willRetry ? "retrying" : "failed") queue=\(kind) attempt=\(attempt + 1)"
-                          + " \(sqe.logCommandFields) error=\(SessionError.taskTimedOut)")
-                guard willRetry else {
-                    await dropQueues()
-                    throw SessionError.taskTimedOut
-                }
-                attempt += 1
-                try await recover(after: nil, on: queue)
-            } catch {
-                debugLog?("NVMeController.\(#function) failed queue=\(kind) attempt=\(attempt + 1)"
-                          + " \(sqe.logCommandFields) error=\(error)")
-                throw error
             }
+        } catch {
+            debugLog?("NVMeController.\(#function) failed queue=\(kind) attempt=\(attempt + 1)"
+                      + " \(sqe.logCommandFields) error=\(error)")
+            throw error
         }
+    }
+
+    private func logRetry(attempt: Int, _ kind: QueueKind, _ sqe: SQE, _ error: any Error) {
+        debugLog?("NVMeController.execute(on:_:data:expectedRead:readInto:) retrying queue=\(kind)"
+                  + " attempt=\(attempt + 1) \(sqe.logCommandFields) error=\(error)")
     }
 
     /// Identify Active Namespace ID list.
