@@ -233,6 +233,29 @@ struct NVMeRecoveryTests {
         await fleet.shutdown()
     }
 
+    /// A retry whose recovery throws still ends the command's log with a
+    /// `failed` line, so a `retrying` line is never the last word.
+    @Test func aRetryWhoseRecoveryFailsIsLoggedAsFailed() async throws {
+        var rejecting = MockTargetFaults()
+        rejecting.rejectLoginStatus = (class: 3, detail: 1)
+        let fleet = NVMeFleet(faultScripts: [Self.healthy, Self.healthy, rejecting])
+        let lines = Mutex<[String]>([])
+        let controller = try await activatedController(
+            fleet: fleet, policy: testPolicy(retries: 1, recoveryAttempts: 2)) {
+            $0.debugLog = { line in lines.withLock { $0.append(line) } }
+        }
+        await fleet.shutdown()
+        await #expect(throws: (any Error).self) { _ = try await controller.activeNamespaces() }
+        let outcomes = lines.withLock { $0 }.filter {
+            $0.hasPrefix("NVMeController.execute(on:_:data:expectedRead:readInto:) ")
+                && ($0.contains(" retrying ") || $0.contains(" failed ") || $0.contains(" finished "))
+        }
+        let retry = try #require(outcomes.lastIndex { $0.contains(" retrying ") })
+        #expect(outcomes.count == retry + 2, "\(outcomes)")
+        #expect(outcomes.last?.contains(" failed queue=admin attempt=2 ") == true, "\(outcomes)")
+        await fleet.shutdown()
+    }
+
     /// The 2026-11-09 failure, daemon side: a NAS holding I/O behind a slow
     /// flush while its admin queue still answers. The attempt times out, the
     /// controller reconnects and resends, and the resend lands once the hold
