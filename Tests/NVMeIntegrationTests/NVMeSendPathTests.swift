@@ -3,10 +3,8 @@ import Testing
 @testable import NVMeMockTarget
 @testable import NVMeKit
 
-/// A transport the test steers: it can hold what the queue has received
-/// before handing it over, and hold a send that starts with an H2CData PDU,
-/// which is what a full socket buffer does to an R2T answer.
-final class SteeredNVMeTransport: ConnectionTransport, @unchecked Sendable {
+/// Holds H2CData sends to model a socket under write backpressure.
+final class SteeredNVMeTransport: ConnectionTransport {
     /// Lets waiters through while open; holds them while closed.
     final class Gate: @unchecked Sendable {
         private let lock = NSLock()
@@ -42,31 +40,20 @@ final class SteeredNVMeTransport: ConnectionTransport, @unchecked Sendable {
     }
 
     private let inner: any ConnectionTransport
-    let inbound = Gate()
     let dataOut = Gate()
-    private let lock = NSLock()
-    private var sent = 0
-    /// Sends handed to the transport so far, held ones included.
-    var sendCount: Int { lock.lock(); defer { lock.unlock() }; return sent }
 
     init(wrapping inner: any ConnectionTransport) { self.inner = inner }
 
-    private func noteSend() { lock.lock(); sent += 1; lock.unlock() }
-
     func send(_ data: Data) async throws {
-        noteSend()
         if data.first == NVMeTCPPDUType.h2cData.rawValue { await dataOut.pass() }
         try await inner.send(data)
     }
 
     func receive() async throws -> Data? {
-        let chunk = try await inner.receive()
-        await inbound.pass()
-        return chunk
+        try await inner.receive()
     }
 
     func close() async {
-        inbound.release()
         dataOut.release()
         await inner.close()
     }
@@ -119,23 +106,54 @@ struct NVMeSendPathTests {
 
         // Larger than the in-capsule limit, so the controller answers with an R2T.
         let payload = Self.pattern(64 << 10)
-        io.inbound.close()
-        let sendsBefore = io.sendCount
-        let write = Task { try await device.write(offset: 0, data: payload) }
-        await eventually("the write capsule was sent") { io.sendCount == sendsBefore + 1 }
-        let read = Task { try await device.read(offset: 100 * 4096, length: 4096) }
-        await eventually("the read capsule was sent") { io.sendCount == sendsBefore + 2 }
-
         io.dataOut.close()
-        io.inbound.release()
+        defer { io.dataOut.release() }
+        let write = Task { try await device.write(offset: 0, data: payload) }
+        await eventually("the H2CData send is blocked") { io.dataOut.everHeld == 1 }
 
-        // The read finishes although the write's H2CData has not left.
-        #expect(try await withDeadline(.seconds(5)) { try await read.value } == stored)
-        #expect(io.dataOut.everHeld == 1, "the R2T answer should be the send in the gate")
+        // Keep the send blocked until the subsequent read completes.
+        let received = try await withDeadline(.seconds(5)) {
+            try await device.read(offset: 100 * 4096, length: 4096)
+        }
+        #expect(received == stored)
 
         io.dataOut.release()
         try await withDeadline(.seconds(5)) { try await write.value }
         #expect(await fleet.disk.read(lba: 0, blocks: 16) == payload)
+        try await controller.logout()
+        await fleet.shutdown()
+    }
+
+    @Test func aDeepQueueCanAnswerEveryAdmittedWriteUnderBackpressure() async throws {
+        var config = MockNVMeConfig()
+        config.inCapsuleDataBytes = 0
+        let fleet = NVMeFleet(config: config)
+        let log = TransportLog()
+        let controller = NVMeController(config: testControllerConfig(), policy: testPolicy(retries: 0)) {
+            let transport = SteeredNVMeTransport(wrapping: await fleet.makeTransport())
+            log.add(transport)
+            return transport
+        }
+        try await controller.activate()
+        let io = try #require(log.all.last)
+        io.dataOut.close()
+        defer { io.dataOut.release() }
+        let payload = Data(repeating: 0x55, count: 4096)
+        let writes = (0 ..< 65).map { index in
+            Task {
+                let sqe = NVMeCommands.write(commandID: 0, nsid: 1, slba: UInt64(index),
+                                             blocks: 1, blockSize: 4096, fua: false, inCapsule: false)
+                _ = try await controller.execute(sqe, data: payload)
+            }
+        }
+        await eventually("all writes have been solicited") { await fleet.subsystem.r2tsSent == writes.count }
+        // The mock handles commands in order. Its reply to this read follows
+        // every R2T, even while the first H2CData send remains parked.
+        let read = NVMeCommands.read(commandID: 0, nsid: 1, slba: 100, blocks: 1, blockSize: 4096)
+        _ = try await controller.execute(read, expectedRead: 4096)
+        io.dataOut.release()
+        for write in writes { try await write.value }
+        #expect(await controller.recoveryCount == 0)
         try await controller.logout()
         await fleet.shutdown()
     }
