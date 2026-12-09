@@ -12,7 +12,7 @@ struct NVMeLoopbackTCPTests {
     @Test func attachWriteFlushReadOverTCP() async throws {
         let disk = RAMDisk(blockSize: 512, capacityBlocks: 2048)
         var config = MockNVMeConfig()
-        config.discoveryEntries = [(subnqn: config.subsystemNQN, traddr: "127.0.0.1", trsvcid: "0")]
+        config.discoveryEntries = [(subnqn: config.subsystemNQN, traddr: "127.0.0.1", trsvcid: "4420")]
         let subsystem = MockNVMeSubsystem(config: config, disk: disk)
         let server = try MockTargetServer { await subsystem.serve($0) }
         let port = try await server.start()

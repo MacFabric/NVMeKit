@@ -819,16 +819,20 @@ actor MockNVMeQueue {
                 try await respond(cid: cid, status: .invalidField)
                 return
             }
-            let numd = UInt32(sqe.bytes.leU16(42)) | UInt32(sqe.bytes.leU16(44)) << 16
-            let length = Int(numd + 1) * 4
+            let numd = UInt64(sqe.bytes.leU16(42)) | UInt64(sqe.bytes.leU16(44)) << 16
+            let byteLength = (numd + 1) * 4
+            guard byteLength <= 4 << 20, let length = Int(exactly: byteLength) else {
+                try await respond(cid: cid, status: .invalidField)
+                return
+            }
             if let status = await dataSGLStatus(sqe, expected: length, inCapsule: Data(), isWrite: false) {
                 try await respond(cid: cid, status: status)
                 return
             }
-            let offset = Int(sqe.bytes.leU64(48))
+            let rawOffset = sqe.bytes.leU64(48)
             let page = discoveryLogPage()
             var slice = Data(count: length)
-            if offset < page.count {
+            if rawOffset < UInt64(page.count), let offset = Int(exactly: rawOffset) {
                 let n = min(length, page.count - offset)
                 slice.setSub(page.sub(offset, n), 0)
             }
@@ -946,12 +950,17 @@ actor MockNVMeQueue {
         case NVMeOpcode.NVM.write:
             let slba = sqe.bytes.leU64(40)
             let fua = sqe.bytes.leU16(50) & 0x4000 != 0
-            let total = blocks * disk.blockSize
+            let (total, sizeOverflow) = blocks.multipliedReportingOverflow(by: disk.blockSize)
+            guard !sizeOverflow, total <= (64 << 20) else {
+                try await respond(cid: cid, status: .invalidField)
+                return
+            }
             if let status = await dataSGLStatus(sqe, expected: total, inCapsule: inCapsule, isWrite: true) {
                 try await respond(cid: cid, status: status)
                 return
             }
-            guard slba + UInt64(blocks) <= disk.capacityBlocks else {
+            let (endLBA, lbaOverflow) = slba.addingReportingOverflow(UInt64(blocks))
+            guard !lbaOverflow, endLBA <= disk.capacityBlocks else {
                 try await respond(cid: cid, status: .lbaOutOfRange)
                 return
             }

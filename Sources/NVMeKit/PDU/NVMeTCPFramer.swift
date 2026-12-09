@@ -204,7 +204,10 @@ public struct NVMeTCPDeframer: Sendable {
             throw NVMeTCPError.malformed("DDGSTF does not match the negotiated data digest")
         }
         let ddgst = digests.data ? 4 : 0
-        guard pdo >= hlen + hdgst, pdo + ddgst <= plen else {
+        // §3.6.1: PDO != 0 implies data is present, so at least one byte of
+        // payload must lie between PDO and the trailing DDGST (otherwise
+        // `nextHead()` would have no segment to attach the 4-byte DDGST to).
+        guard pdo >= hlen + hdgst, pdo + ddgst < plen else {
             throw NVMeTCPError.malformed("PDO \(pdo) is inconsistent with HLEN \(hlen) / PLEN \(plen)")
         }
         return Layout(type: header.type, flags: header.flags, hlen: hlen, headerDigestLength: hdgst,

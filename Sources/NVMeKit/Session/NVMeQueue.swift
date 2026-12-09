@@ -44,6 +44,8 @@ public actor NVMeQueue {
         /// Bytes every R2T so far has asked for; the next one must start
         /// exactly here (NVMe/TCP 1.1 §3.3.2.2).
         var solicitedBytes = 0
+        /// R2Ts accepted so far for this write command.
+        var r2tCount = 0
         /// Where C2HData is received: the caller's region, or one made here.
         /// Not zeroed in advance; `complete` clears whatever was never
         /// delivered before the bytes can be seen. nil for a command that
@@ -82,12 +84,18 @@ public actor NVMeQueue {
     /// arriving, and where that data is going.
     private struct Inbound {
         let head: NVMeTCPDeframer.Head
+        /// CID of the C2HData command when `placement` was taken; nil otherwise.
+        let cid: UInt16?
         /// The command's own buffer, when the checks `handleC2HData` will
         /// make have already been made; nil for every other PDU, whose data
         /// is taken whole.
-        let placement: UnsafeMutableRawBufferPointer?
+        var placement: UnsafeMutableRawBufferPointer?
         /// Keeps `placement`'s memory alive while it is being filled.
-        let owner: ReadBuffer?
+        var owner: ReadBuffer?
+        /// True when the command was cancelled after direct placement began:
+        /// remaining bytes are drained into a scratch buffer so framing and
+        /// digests stay intact without writing to the caller's `ReadBuffer`.
+        var discarding = false
         var filled = 0
     }
 
@@ -136,6 +144,15 @@ public actor NVMeQueue {
     /// it from IOCCSZ on the I/O queue once Identify Controller is in.
     public private(set) var inCapsuleLimit: Int
 
+    /// Maximum background H2CData sends queued ahead of a stalled socket
+    /// before closing the queue.
+    static let maxQueuedBackgroundSends = 64
+    /// Minimum bytes an R2T may solicit unless it reaches the end of the write
+    /// (blocks 1-byte R2T task-chain exhaustion).
+    static let minR2TBytes = 512
+    /// Maximum R2Ts accepted for one write command.
+    static let maxR2TsPerTask = 4096
+
     private var state: State = .idle
     private var closeReason: NVMeConnectionError?
     private var pending: [UInt16: PendingCommand] = [:]
@@ -143,6 +160,7 @@ public actor NVMeQueue {
     private var slotWaiters: [Awaitable<Void>] = []
     private var closeWaiters: [CheckedContinuation<NVMeConnectionError, Never>] = []
     private var readLoop: Task<Void, Never>?
+    private var queuedBackgroundSends = 0
 
     public init(transport: any ConnectionTransport, queueID: UInt16, entries: UInt16,
                 requestDigests: Bool, maxPDUBytes: Int, inCapsuleLimit: Int = 8192,
@@ -218,12 +236,18 @@ public actor NVMeQueue {
             commandID: 0, queueID: queueID, queueEntries: entries, keepAliveMS: keepAliveMS,
             hostID: host.hostID, controllerID: controllerID,
             subsystemNQN: subsystemNQN, hostNQN: host.nqn)
-        let completion = try await submit(sqe, data: data, expectedRead: 0, forceInCapsule: true)
-        let status = completion.cqe.status
-        guard status.isSuccess else {
-            throw BlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: NVMeOpcode.Admin.fabrics)
+        do {
+            let completion = try await submit(sqe, data: data, expectedRead: 0, forceInCapsule: true)
+            let status = completion.cqe.status
+            guard status.isSuccess else {
+                await close(reason: .closed)
+                throw BlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: NVMeOpcode.Admin.fabrics)
+            }
+            return (UInt16(completion.cqe.dw0 & 0xFFFF), completion.cqe.dw0 >> 16 != 0)
+        } catch {
+            await close(reason: .closed)
+            throw error
         }
-        return (UInt16(completion.cqe.dw0 & 0xFFFF), completion.cqe.dw0 >> 16 != 0)
     }
 
     /// Synchronous-style PDU pull used only before the read loop starts.
@@ -279,6 +303,9 @@ public actor NVMeQueue {
     private func submit(_ sqe: SQE, data: Data, expectedRead: Int, readInto: ReadBuffer.Region? = nil,
                         forceInCapsule: Bool) async throws -> NVMeCompletion {
         try ensureOpen()
+        guard expectedRead >= 0, expectedRead <= Int(UInt32.max), data.count <= Int(UInt32.max) else {
+            throw NVMeConnectionError.protocolError("transfer length out of 32-bit SGL range")
+        }
         if let readInto, readInto.count < expectedRead {
             throw NVMeConnectionError.protocolError(
                 "read of \(expectedRead) bytes given a destination of \(readInto.count)")
@@ -303,8 +330,14 @@ public actor NVMeQueue {
         } else if expectedRead > 0 {
             sqe.sgl = .transport(length: UInt32(expectedRead))
         }
-        let command = PendingCommand(opcode: sqe.opcode, writeData: data, expectedRead: expectedRead,
-                                     readInto: readInto)
+        let command = PendingCommand(
+            opcode: sqe.opcode,
+            // An in-capsule write already carried all of its data in CapsuleCmd;
+            // retaining empty writeData ensures any subsequent R2T is refused.
+            writeData: inCapsule ? Data() : data,
+            expectedRead: expectedRead,
+            readInto: readInto
+        )
         pending[cid] = command
 
         if let debugLog {
@@ -404,12 +437,25 @@ public actor NVMeQueue {
         waiter.complete(.success(()))
     }
 
-    private func tombstone(cid: UInt16) {
+    private func tombstone(cid: UInt16) async {
         guard state == .connected, let command = pending[cid], !command.terminated else { return }
         // Unblock the caller now; there is no cheap Abort on NVMe-oF, and the
         // entry stays so the eventual completion is absorbed, not mistaken.
         command.terminated = true
+        if var current = inbound, current.cid == cid {
+            current.placement = nil
+            current.owner = nil
+            current.discarding = true
+            inbound = current
+        }
         command.completion.complete(.failure(CancellationError()))
+        // Bound tombstones so a controller that ignores cancelled commands
+        // cannot permanently starve queue slots or leak write buffers.
+        let tombstones = pending.values.reduce(0) { $0 + ($1.terminated ? 1 : 0) }
+        let limit = max(1, Int(entries - 1) / 2)
+        if tombstones >= limit {
+            await close(reason: .connectionLost("too many uncompleted cancelled commands (\(tombstones))"))
+        }
     }
 
     /// The R2T answer most recently queued. Each waits for the one before,
@@ -429,17 +475,28 @@ public actor NVMeQueue {
     /// command already holds, so no memory is added; a send that fails closes
     /// the connection exactly as an awaited one does; and one that never
     /// completes is ended, as before, by whoever closes the connection.
-    private func sendWithoutWaiting(_ parts: [Data]) {
+    private func sendWithoutWaiting(_ parts: [Data]) throws {
+        guard queuedBackgroundSends < Self.maxQueuedBackgroundSends else {
+            throw fatal(.pduSequenceError,
+                        "outbound H2CData send queue exceeded \(Self.maxQueuedBackgroundSends) pending sends")
+        }
+        queuedBackgroundSends += 1
         let previous = lastDataSend
         let transport = self.transport
         lastDataSend = Task { [weak self] in
             await previous?.value
             do {
                 try await transport.send(contentsOf: parts)
+                await self?.finishBackgroundSend()
             } catch {
+                await self?.finishBackgroundSend()
                 await self?.close(reason: .connectionLost("send failed: \(error)"))
             }
         }
+    }
+
+    private func finishBackgroundSend() {
+        if queuedBackgroundSends > 0 { queuedBackgroundSends -= 1 }
     }
 
     private func sendRaw(_ parts: [Data]) async throws {
@@ -514,10 +571,30 @@ public actor NVMeQueue {
                     continue
                 }
                 let target = placement(for: head)
-                inbound = Inbound(head: head, placement: target?.bytes, owner: target?.owner)
+                inbound = Inbound(
+                    head: head,
+                    cid: target != nil ? head.psh.leU16(0) : nil,
+                    placement: target?.bytes,
+                    owner: target?.owner
+                )
             }
             guard var current = inbound else { continue }
             let head = current.head
+            if current.discarding {
+                var scratch = [UInt8](repeating: 0, count: 4096)
+                while deframer.dataRemaining > 0 {
+                    let moved = scratch.withUnsafeMutableBytes { deframer.readData(into: $0) }
+                    if moved == 0 { return }
+                }
+                let end = deframer.finishData()
+                guard end != .needMore else { return }
+                inbound = nil
+                try handleC2HData(
+                    cccid: head.psh.leU16(0), dataOffset: head.psh.leU32(4), length: head.dataLength, data: nil,
+                    last: head.flags.contains(.lastPDU), success: head.flags.contains(.success),
+                    dataDigestFailed: end == .digestFailed)
+                continue
+            }
             guard let room = current.placement else {
                 guard let (data, digestFailed) = deframer.takeData() else { return }
                 inbound = nil
@@ -636,6 +713,12 @@ public actor NVMeQueue {
         guard let command = pending[cccid] else {
             throw fatal(.invalidPDUHeader, fei: FieldOffset.cccid, "C2HData for unknown CID \(cccid)")
         }
+        guard length > 0 else {
+            throw fatal(.invalidPDUHeader, fei: FieldOffset.cccid, "empty C2HData for CID \(cccid)")
+        }
+        guard command.expectedRead > 0 else {
+            throw fatal(.pduSequenceError, "C2HData for non-read CID \(cccid)")
+        }
         if dataDigestFailed { command.dataDigestFailed = true }
         guard !command.dataComplete else {
             throw fatal(.pduSequenceError, "C2HData for CID \(cccid) after its LAST_PDU")
@@ -681,7 +764,16 @@ public actor NVMeQueue {
             throw fatal(.dataTransferOutOfRange,
                 "R2T requests bytes beyond the write buffer (offset \(start), \(length) of \(command.writeData.count))")
         }
+        let remaining = command.writeData.count - start
+        guard length >= min(remaining, Self.minR2TBytes) else {
+            throw fatal(.dataTransferOutOfRange,
+                "R2T requests \(length) bytes with \(remaining) remaining (minimum \(Self.minR2TBytes))")
+        }
+        guard command.r2tCount < Self.maxR2TsPerTask else {
+            throw fatal(.pduSequenceError, "R2T count exceeded \(Self.maxR2TsPerTask) for CID \(r2t.cccid)")
+        }
         command.solicitedBytes = start + length
+        command.r2tCount += 1
         // Built whole, as slices of the command's buffer, and queued as one
         // send that is not waited for; see `sendWithoutWaiting`.
         let chunk = max(1, Int(maxH2CData))
@@ -696,7 +788,7 @@ public actor NVMeQueue {
             wire += serializer.serializeParts(pdu.encode())
             offset = next
         }
-        sendWithoutWaiting(wire)
+        try sendWithoutWaiting(wire)
     }
 
     private func close(reason: NVMeConnectionError) async {
@@ -717,5 +809,6 @@ public actor NVMeQueue {
         slotWaiters = []
         for w in closeWaiters { w.resume(returning: reason) }
         closeWaiters = []
+        queuedBackgroundSends = 0
     }
 }

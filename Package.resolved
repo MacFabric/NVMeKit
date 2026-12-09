@@ -1,13 +1,13 @@
 {
-  "originHash" : "850f26679536849c89387d7a036f19c5840dd437ad2637424b17ba9100cdad36",
+  "originHash" : "d0268b23c7ef90e06f1e8cedc696b16c01dca7f4540970ca219cf4787e0ce208",
   "pins" : [
     {
       "identity" : "fabrickit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/MacFabric/FabricKit",
       "state" : {
-        "revision" : "6b5a7b1f347698aa91b14654495f1a4383163da7",
-        "version" : "0.1.2"
+        "revision" : "c61263157ff36aac3087a4b5c894f4a987a7bab8",
+        "version" : "0.1.3"
       }
     }
   ],

@@ -2,7 +2,7 @@ import Foundation
 
 /// Describes queue operations and their outcomes. Debug tracing also reports the
 /// wire fields, including the controller's original status on locally failed reads.
-public final class NVMeTracingTransport: ConnectionTransport, @unchecked Sendable {
+public final class NVMeTracingTransport: ConnectionTransport, ConnectionPathReporting, @unchecked Sendable {
     private let inner: any ConnectionTransport
     private let logPrefix: String
     let connectionID: UUID?
@@ -19,6 +19,12 @@ public final class NVMeTracingTransport: ConnectionTransport, @unchecked Sendabl
     private let lock = NSLock()
     private var txFramer = NVMeTCPDeframer(maxPDUBytes: 4 << 20)
     private var rxFramer = NVMeTCPDeframer(maxPDUBytes: 4 << 20)
+    private var txDesynced = false
+    private var rxDesynced = false
+
+    public var connectedPath: ConnectedPath {
+        (inner as? any ConnectionPathReporting)?.connectedPath ?? ConnectedPath()
+    }
 
     public init(
         _ inner: any ConnectionTransport,
@@ -46,14 +52,14 @@ public final class NVMeTracingTransport: ConnectionTransport, @unchecked Sendabl
     }
 
     public func send(_ data: Data) async throws {
-        trace(direction: "→", data: data, framer: \.txFramer)
+        trace(direction: "→", data: data, framer: \.txFramer, desynced: \.txDesynced)
         try await inner.send(data)
     }
 
     public func receive() async throws -> Data? {
         let data = try await inner.receive()
         if let data, !data.isEmpty {
-            trace(direction: "←", data: data, framer: \.rxFramer)
+            trace(direction: "←", data: data, framer: \.rxFramer, desynced: \.rxDesynced)
         }
         return data
     }
@@ -64,26 +70,44 @@ public final class NVMeTracingTransport: ConnectionTransport, @unchecked Sendabl
     }
 
     private func trace(direction: String, data: Data,
-                       framer keyPath: ReferenceWritableKeyPath<NVMeTracingTransport, NVMeTCPDeframer>) {
+                       framer keyPath: ReferenceWritableKeyPath<NVMeTracingTransport, NVMeTCPDeframer>,
+                       desynced desyncKeyPath: ReferenceWritableKeyPath<NVMeTracingTransport, Bool>) {
         lock.lock()
+        guard !self[keyPath: desyncKeyPath] else {
+            lock.unlock()
+            return
+        }
         self[keyPath: keyPath].append(data)
         var lines: [String] = []
-        while let raw = try? self[keyPath: keyPath].next() {
-            guard let pdu = try? AnyNVMeTCPPDU.decode(raw) else {
-                lines.append(String(format: "Undecodable PDU type=0x%02x", raw.type))
-                continue
+        do {
+            while let raw = try self[keyPath: keyPath].next() {
+                guard let pdu = try? AnyNVMeTCPPDU.decode(raw) else {
+                    lines.append(String(format: "Undecodable PDU type=0x%02x", raw.type))
+                    continue
+                }
+                let line = summary(pdu, dataDigestFailed: raw.dataDigestFailed)
+                if let line { lines.append(line) }
+                if level == .debug {
+                    let wire = wireDescription(pdu)
+                    if wire != line { lines.append(wire) }
+                }
+                if case .icResp(let icresp) = pdu {
+                    // From here on both directions carry the negotiated digests.
+                    txFramer.digests = icresp.digests
+                    rxFramer.digests = icresp.digests
+                }
             }
-            let line = summary(pdu, dataDigestFailed: raw.dataDigestFailed)
-            if let line { lines.append(line) }
-            if level == .debug {
-                let wire = wireDescription(pdu)
-                if wire != line { lines.append(wire) }
+            if self[keyPath: keyPath].buffered > (4 << 20) + 4096 {
+                self[keyPath: desyncKeyPath] = true
+                self[keyPath: keyPath] = NVMeTCPDeframer(maxPDUBytes: 4 << 20)
+                lines.append("buffer limit exceeded; trace disabled")
             }
-            if case .icResp(let icresp) = pdu {
-                // From here on both directions carry the negotiated digests.
-                txFramer.digests = icresp.digests
-                rxFramer.digests = icresp.digests
-            }
+        } catch {
+            // Stop buffering on framing loss so tracing can never grow memory
+            // without bound.
+            self[keyPath: desyncKeyPath] = true
+            self[keyPath: keyPath] = NVMeTCPDeframer(maxPDUBytes: 4 << 20)
+            lines.append("framing lost (\(error)); trace disabled")
         }
         lock.unlock()
         for line in lines {

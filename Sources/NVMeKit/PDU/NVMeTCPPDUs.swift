@@ -311,6 +311,9 @@ public struct C2HDataPDU: NVMeTCPPDU {
         cccid = raw.psh.leU16(0)
         dataOffset = raw.psh.leU32(4)
         let dataLength = raw.psh.leU32(8)
+        guard dataLength > 0 else {
+            throw NVMeTCPError.malformed("empty C2HData PDU")
+        }
         guard dataLength == UInt32(raw.data.count) else {
             throw NVMeTCPError.malformed("C2HData DATAL \(dataLength) but \(raw.data.count) bytes of data")
         }

@@ -36,7 +36,11 @@ public enum NVMeDiscovery {
             return page.entries
                 .filter { $0.trtype == DiscoveryLogEntry.transportTCP && $0.subtype == DiscoveryLogEntry.subtypeNVM }
                 .filter { $0.tcpPort != nil && !$0.secureChannelRequired }
-                .map { DiscoveredTarget(name: $0.subnqn, addresses: ["\($0.traddr):\($0.tcpPort!)"]) }
+                .filter { NQN.isValid($0.subnqn) && !$0.traddr.isEmpty }
+                .map { entry in
+                    let host = entry.traddr.contains(":") ? "[\(entry.traddr)]" : entry.traddr
+                    return DiscoveredTarget(name: entry.subnqn, addresses: ["\(host):\(entry.tcpPort!)"])
+                }
         } catch {
             await queue.close()
             throw error

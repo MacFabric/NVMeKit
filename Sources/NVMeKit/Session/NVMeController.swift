@@ -61,6 +61,7 @@ public actor NVMeController {
     public private(set) var identity: IdentifyController?
     public private(set) var digests = NVMeTCPDigests()
     private var keepaliveTask: Task<Void, Never>?
+    private var activationTask: Task<Void, any Error>?
     private var recoveryTask: Task<Void, any Error>?
     private var loggedOut = false
     /// Latched when recovery gives up: the controller is dead until an
@@ -122,18 +123,29 @@ public actor NVMeController {
     public func activate() async throws {
         loggedOut = false
         recoveryFailed = nil
-        guard ioQueues.isEmpty else { return }
-        try await establish()
+        if !ioQueues.isEmpty { return }
+        if let existing = activationTask {
+            try await existing.value
+            return
+        }
+        let task = Task { try await self.establish() }
+        activationTask = task
+        defer { activationTask = nil }
+        try await task.value
     }
 
-    /// Ends the controller, including a recovery in progress: without
-    /// stopping it, a recovery that was backing off when the user detached
-    /// brought a fresh pair up afterwards — two connections and a keepalive
-    /// nothing would ever stop.
+    /// Ends the controller, including a recovery or activation in progress:
+    /// without stopping it, a recovery that was backing off when the user
+    /// detached brought a fresh pair up afterwards — two connections and a
+    /// keepalive nothing would ever stop.
     public func logout() async throws {
         loggedOut = true
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        if let activation = activationTask {
+            activation.cancel()
+            _ = try? await activation.value
+        }
         if let recovery = recoveryTask {
             recovery.cancel()
             _ = try? await recovery.value
@@ -318,6 +330,11 @@ public actor NVMeController {
     /// which the controller states and can legitimately exceed the login
     /// timeout. A step that runs out closes the queue — the only thing that
     /// ends its parked read — and throws `DeadlineError.timedOut`.
+    /// Upper bound on controller-declared `CAP.TO` so a hostile controller
+    /// setting `CAP.TO = 255` (127.5 s) cannot bypass `loginTimeout` and stall
+    /// bring-up or recovery for minutes.
+    static let maxReadyTimeoutMS = 30_000
+
     static func bringUpAdminQueue(
         _ queue: NVMeQueue, host: NVMeHostIdentity, subsystemNQN: String, keepAliveMS: UInt32,
         timeout: Duration? = SessionPolicy().loginTimeout
@@ -339,8 +356,13 @@ public actor NVMeController {
                 commandID: 0, offset: NVMeProperty.cc, value: NVMeCommands.controllerConfigurationEnable))
             return (controllerID, cap)
         }
-        // CSTS.RDY follows CC.EN within CAP.TO; CFS means it never will.
-        try await withDeadline(.milliseconds(max(cap.readyTimeoutMS, 500))) {
+        // CSTS.RDY follows CC.EN within CAP.TO, bounded by `loginTimeout` (or
+        // `maxReadyTimeoutMS` when no login timeout was set) so a hostile
+        // CAP.TO = 255 cannot stall bring-up for 127.5 s per attempt.
+        let readyCapMS = timeout.map { min(Self.maxReadyTimeoutMS, max(500, Self.milliseconds($0))) }
+            ?? Self.maxReadyTimeoutMS
+        let readyLimitMS = min(max(cap.readyTimeoutMS, 500), readyCapMS)
+        try await withDeadline(.milliseconds(readyLimitMS), onTimeout: { await queue.close() }) {
             while true {
                 let raw = try await queue.submitChecked(
                     NVMeCommands.propertyGet(commandID: 0, offset: NVMeProperty.csts, wide: false)).cqe.dw0
@@ -394,9 +416,18 @@ public actor NVMeController {
                         requestDigests: config.requestDigests, maxPDUBytes: Self.ioPDULimit, debugLog: debugLog)
                     opened.append(ioQueue)
                     let host = config.host, subsystemNQN = config.subsystemNQN
-                    _ = try await withDeadline(policy.loginTimeout, onTimeout: { await ioQueue.close() }) {
+                    let (ioCntlid, ioAuthRequired) = try await withDeadline(
+                        policy.loginTimeout, onTimeout: { await ioQueue.close() }
+                    ) {
                         try await ioQueue.connect(host: host, subsystemNQN: subsystemNQN,
                                                   controllerID: cntlid, keepAliveMS: 0)
+                    }
+                    if ioAuthRequired {
+                        throw BlockDeviceError.nvmeStatus(sct: 1, sc: 0x91, opcode: NVMeOpcode.Admin.fabrics)
+                    }
+                    guard ioCntlid == cntlid else {
+                        throw NVMeConnectionError.protocolError(
+                            "I/O queue \(qid) Connect answered CNTLID \(ioCntlid), expected \(cntlid)")
                     }
                     // In-capsule data is addressed from ICDOFF, which this
                     // initiator only supports at 0 (nvmet's value); anything

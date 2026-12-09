@@ -28,7 +28,13 @@ func fuzzBody(_ data: Data) {
 /// CQE/SQE layouts). A missed bounds check here is a trap, not a wrong
 /// answer.
 private func nvmeStateless(_ data: Data) {
-    for digests in [NVMeTCPDigests(), NVMeTCPDigests(header: true, data: true)] {
+    // Include (header: false, data: true) so mutated headers reach data-digest
+    // layout validation without being rejected at HDGST first.
+    for digests in [
+        NVMeTCPDigests(),
+        NVMeTCPDigests(header: false, data: true),
+        NVMeTCPDigests(header: true, data: true),
+    ] {
         var deframer = NVMeTCPDeframer(digests: digests, maxPDUBytes: 1 << 20)
         deframer.append(data)
         var whole: [RawNVMeTCPPDU] = []

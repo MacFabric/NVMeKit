@@ -19,10 +19,10 @@ FIRST_SEED="${3:-1}"
 OUTDIR="fuzz-failures"
 
 echo "== building nvme-pdu-fuzz with ASan"
-swift build -c release --product nvme-pdu-fuzz -Xswiftc -sanitize=address >/dev/null || {
+swift build -c release --product nvme-pdu-fuzz -Xswiftc -sanitize=address -Xcc -fsanitize=address >/dev/null || {
     echo "BUILD-FAILED"; exit 1;
 }
-BIN="$(swift build -c release --product nvme-pdu-fuzz -Xswiftc -sanitize=address --show-bin-path)/nvme-pdu-fuzz"
+BIN="$(swift build -c release --product nvme-pdu-fuzz -Xswiftc -sanitize=address -Xcc -fsanitize=address --show-bin-path)/nvme-pdu-fuzz"
 
 mkdir -p "$OUTDIR"
 failures=0

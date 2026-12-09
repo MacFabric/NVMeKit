@@ -101,13 +101,19 @@ public actor NVMeBlockDevice: BlockDeviceBackend {
         }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for chunk in plan {
+            var next = 0
+            func addNext() {
+                let chunk = plan[next]
+                next += 1
                 group.addTask { [self] in
                     _ = try await readChunk(lba: chunk.lba, blocks: chunk.blocks,
                                             blockSize: bs, into: chunk.region)
                 }
             }
-            try await group.waitForAll()
+            while next < min(Self.maxChunksInFlight, plan.count) { addNext() }
+            while try await group.next() != nil {
+                if next < plan.count { addNext() }
+            }
         }
         let data = buffer.data()
         debugLog?("NVMeBlockDevice.\(#function) finished nsid=\(nsid)"

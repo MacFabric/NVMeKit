@@ -174,11 +174,12 @@ public struct DiscoveryLogEntry: Sendable, Equatable {
     /// initiator cannot make.
     public var secureChannelRequired: Bool { treq & 0x3 == 0x1 }
 
-    /// TRSVCID as the TCP port it must be (§3.1.2: a decimal ASCII port
-    /// number, or the entry shall not be used).
+    /// TRSVCID as the TCP port it must be (§3.1.2: a non-zero decimal ASCII
+    /// port number, or the entry shall not be used).
     public var tcpPort: UInt16? {
-        guard !trsvcid.isEmpty, trsvcid.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
-        return UInt16(trsvcid)
+        guard !trsvcid.isEmpty, trsvcid.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+              let port = UInt16(trsvcid), port != 0 else { return nil }
+        return port
     }
 
     public init(data: Data) throws {
