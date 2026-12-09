@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import NVMeKit
 @testable import NVMeMockTarget
@@ -76,7 +77,7 @@ struct NVMeSecurityRegressionTests {
                                          fua: false, inCapsule: false)
             return try await queue.submit(sqe, data: Data(repeating: 0xBB, count: 4096))
         }
-        guard case .capsuleCmd(let cap) = try await ctrl.nextPDU() else { return }
+        guard case .capsuleCmd(let cap) = try await ctrl.nextPDU() else { throw TransportError.closed }
         let cid = try SQE(bytes: cap.sqe).commandID
         try await ctrl.send(NVMeR2TPDU(cccid: cid, ttag: 1, offset: 0, length: 1))
 
@@ -128,42 +129,80 @@ struct NVMeSecurityRegressionTests {
         await queue.close()
     }
 
-    @Test("S-22: cancelling a read mid-C2HData does not overwrite the caller's ReadBuffer")
+    /// Signals when the queue asks for another receive after processing a chunk.
+    /// The send gate can hold a delivered capsule before submit starts waiting
+    /// on the completion, just like a delayed transport send callback.
+    private actor ObservedTransport: ConnectionTransport {
+        let pipe: MemoryPipe
+        let sent = SteeredNVMeTransport.Gate()
+        private var lastChunk: Data?
+        private let drained: AsyncStream<Data>.Continuation
+
+        init(_ pipe: MemoryPipe, drained: AsyncStream<Data>.Continuation) {
+            self.pipe = pipe
+            self.drained = drained
+        }
+
+        func send(_ data: Data) async throws {
+            try await pipe.send(data)
+            await sent.pass()
+        }
+
+        func receive() async throws -> Data? {
+            if let lastChunk { drained.yield(lastChunk) }
+            lastChunk = try await pipe.receive()
+            return lastChunk
+        }
+
+        func close() async {
+            sent.release()
+            drained.finish()
+            await pipe.close()
+        }
+    }
+
+    @Test("Cancelling a controller read releases its destination before returning")
     func cancelMidC2HDataDoesNotOverwriteReadBuffer() async throws {
+        let fleet = NVMeFleet()
         let (hostSide, ctrlSide) = MemoryPipe.pair()
+        let (drained, progress) = AsyncStream<Data>.makeStream()
+        let io = ObservedTransport(hostSide, drained: progress)
+        let controller = NVMeController(config: testControllerConfig(), policy: testPolicy()) {
+            if await fleet.connectionsServed == 0 { return await fleet.makeTransport() }
+            return io
+        }
         let ctrl = ScriptedController(ctrlSide)
-        let queue = NVMeQueue(transport: hostSide, queueID: 1, entries: 16,
-                              requestDigests: false, maxPDUBytes: 1 << 20)
-        async let connect = queue.connect(host: testHost, subsystemNQN: "nqn.2026-08.test.example:disk0",
-                                          controllerID: 1, keepAliveMS: 0)
+        async let activation: Void = controller.activate()
         try await ctrl.acceptQueueConnect()
-        _ = try await connect
+        try await activation
+        io.sent.close()
+        defer { io.sent.release() }
 
         let buffer = ReadBuffer(count: 4096)
-        buffer.zero(0 ..< 4096)
-
-        let readTask = Task {
+        let read = Task {
             let sqe = NVMeCommands.read(commandID: 0, nsid: 1, slba: 0, blocks: 8, blockSize: 512)
-            return try await queue.submit(sqe, expectedRead: 4096, readInto: buffer.whole)
+            return try await controller.execute(sqe, expectedRead: 4096, readInto: buffer.whole)
         }
-        guard case .capsuleCmd(let cap) = try await ctrl.nextPDU() else { return }
+        guard case .capsuleCmd(let cap) = try await ctrl.nextPDU() else { throw TransportError.closed }
         let cid = try SQE(bytes: cap.sqe).commandID
-
         let wire = ctrl.serializer.serialize(
             C2HDataPDU(cccid: cid, dataOffset: 0, data: Data(repeating: 0xCC, count: 4096),
                        last: true, success: true).encode())
-        try await ctrl.transport.send(wire.prefix(24 + 512))
-        try await Task.sleep(for: .milliseconds(50))
-
-        readTask.cancel()
-        _ = await readTask.result
-        buffer.write(Data(repeating: 0x33, count: 4096), at: 0)
-
-        try await ctrl.transport.send(wire.dropFirst(24 + 512))
-        try await Task.sleep(for: .milliseconds(50))
-
-        #expect(buffer.data() == Data(repeating: 0x33, count: 4096))
-        await queue.close()
+        let first = wire.prefix(24 + 512)
+        let tail = wire.dropFirst(first.count)
+        try await ctrl.transport.send(first)
+        var chunks = drained.makeAsyncIterator()
+        while try #require(await chunks.next()) != first {}
+        read.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await read.value }
+        let replacement = Data(repeating: 0x33, count: 4096)
+        buffer.write(replacement, at: 0)
+        try await ctrl.transport.send(tail)
+        #expect(await chunks.next() == tail)
+        #expect(buffer.data() == replacement)
+        io.sent.release()
+        try await controller.logout()
+        await fleet.shutdown()
     }
 
     @Test("S-23: NVMeDiscovery filters spoofed IQNs and port 0, and brackets IPv6 addresses")
@@ -179,9 +218,8 @@ struct NVMeSecurityRegressionTests {
         let serve = Task { await subsystem.serve(targetSide) }
 
         let targets = try await NVMeDiscovery.getLogPage(transport: hostSide, host: testHost)
-        #expect(targets.count == 1)
-        #expect(targets[0].name == "nqn.2026-08.test.example:v6disk")
-        #expect(targets[0].addresses == ["[2001:db8::1]:4420"])
+        #expect(targets == [DiscoveredTarget(name: "nqn.2026-08.test.example:v6disk",
+                                              addresses: ["[2001:db8::1]:4420"])])
         await serve.value
     }
 
@@ -203,6 +241,145 @@ struct NVMeSecurityRegressionTests {
         _ = try await (a, b)
         // One admin queue + one I/O queue = 2 connections (not 4).
         #expect(await connects.count == 2)
+        try await controller.logout()
+        await fleet.shutdown()
+    }
+
+    @Test func cancellingTheOnlyActivationWaiterAllowsAFreshLogin() async throws {
+        let gate = SteeredNVMeTransport.Gate()
+        gate.close()
+        defer { gate.release() }
+        let (started, notify) = AsyncStream<Void>.makeStream()
+        let attempts = Mutex(0)
+        let cancelled = Mutex(0)
+        let fleet = NVMeFleet()
+        let controller = NVMeController(config: testControllerConfig(), policy: testPolicy()) {
+            attempts.withLock { $0 += 1 }
+            notify.yield(())
+            await gate.pass()
+            if Task.isCancelled {
+                cancelled.withLock { $0 += 1 }
+                throw CancellationError()
+            }
+            return await fleet.makeTransport()
+        }
+        let first = Task { try await controller.activate() }
+        var starts = started.makeAsyncIterator()
+        _ = await starts.next()
+        first.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await withDeadline(.seconds(2)) { try await first.value }
+        }
+        gate.release()
+        try await controller.activate()
+        #expect(attempts.withLock { $0 } == 3)
+        #expect(cancelled.withLock { $0 } == 1)
+        #expect(await fleet.connectionsServed == 2)
+        try await controller.logout()
+        await fleet.shutdown()
+    }
+
+    @Test func cancellationAfterQueuePublicationPreservesSuccess() async throws {
+        let waiter = Mutex<Task<Void, any Error>?>(nil)
+        let fleet = NVMeFleet()
+        let config = testControllerConfig {
+            $0.debugLog = { line in
+                if line.hasPrefix("NVMeController.activate finished") {
+                    waiter.withLock { $0 }?.cancel()
+                }
+            }
+        }
+        let controller = NVMeController(config: config, policy: testPolicy()) { await fleet.makeTransport() }
+        let gate = SteeredNVMeTransport.Gate()
+        gate.close()
+        let login = Task {
+            await gate.pass()
+            try await controller.activate()
+        }
+        waiter.withLock { $0 = login }
+        gate.release()
+        try await login.value
+        #expect(login.isCancelled)
+        #expect(await controller.ioQueueCount == 1)
+        try await controller.logout()
+        await fleet.shutdown()
+    }
+
+    // Exercise cancellation during the admin and I/O queue handshakes.
+    @Test(arguments: [1, 2], [false, true])
+    func cancellingASilentHandshakeAllowsAFreshLogin(stalledConnection: Int, viaLogout: Bool) async throws {
+        let attempts = Mutex(0)
+        let fleet = NVMeFleet()
+        let (host, peer) = MemoryPipe.pair()
+        var policy = testPolicy()
+        policy.loginTimeout = nil
+        let controller = NVMeController(config: testControllerConfig(), policy: policy) {
+            let attempt = attempts.withLock { $0 += 1; return $0 }
+            if attempt == stalledConnection { return host }
+            return await fleet.makeTransport()
+        }
+        let first = Task { try await controller.activate() }
+        // Receipt of ICReq proves the transport exists and is owned by this attempt.
+        _ = try #require(try await peer.receive())
+        do {
+            if viaLogout {
+                try await withDeadline(.seconds(2)) { try await controller.logout() }
+                await #expect(throws: (any Error).self) { try await first.value }
+            } else {
+                first.cancel()
+                await #expect(throws: CancellationError.self) {
+                    try await withDeadline(.seconds(2)) { try await first.value }
+                }
+            }
+            let eof = try await withDeadline(.seconds(2)) { try await peer.receive() }
+            #expect(eof == nil)
+            #expect(await controller.ioQueueCount == 0)
+            try await withDeadline(.seconds(2)) { try await controller.activate() }
+            #expect(attempts.withLock { $0 } == stalledConnection + 2)
+        } catch {
+            await peer.close()
+            await fleet.shutdown()
+            throw error
+        }
+        try await controller.logout()
+        await fleet.shutdown()
+    }
+
+    @Test func cancellingOneActivationWaiterPreservesTheSharedLogin() async throws {
+        let gate = SteeredNVMeTransport.Gate()
+        gate.close()
+        defer { gate.release() }
+        let (started, notify) = AsyncStream<Void>.makeStream()
+        let attempts = Mutex(0)
+        let fleet = NVMeFleet()
+        let controller = NVMeController(config: testControllerConfig(), policy: testPolicy()) {
+            attempts.withLock { $0 += 1 }
+            notify.yield(())
+            await gate.pass()
+            try Task.checkCancellation()
+            return await fleet.makeTransport()
+        }
+        let first = Task { try await controller.activate() }
+        var starts = started.makeAsyncIterator()
+        _ = await starts.next()
+
+        // Both calls run on the controller. Queue the cancellation on that
+        // actor so it runs when the second caller suspends waiting for login.
+        func join(_ controller: isolated NVMeController) async throws {
+            Task {
+                _ = controller.ioQueueCount
+                first.cancel()
+            }
+            try await controller.activate()
+        }
+        let second = Task { try await join(controller) }
+        await #expect(throws: CancellationError.self) {
+            try await withDeadline(.seconds(2)) { try await first.value }
+        }
+        gate.release()
+        try await second.value
+        #expect(attempts.withLock { $0 } == 2)
+        #expect(await fleet.connectionsServed == 2)
         try await controller.logout()
         await fleet.shutdown()
     }
