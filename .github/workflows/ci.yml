@@ -22,7 +22,10 @@ env:
 jobs:
   test:
     name: Build and test
-    runs-on: xcode-27
+    # GitHub's hosted Xcode 27 image, unless the MAC_RUNNER variable names other
+    # labels, such as ["self-hosted","xcode-27"] for the organization's own
+    # runner. That runner has one Xcode, and Xcode_27.2.app is an alias for it.
+    runs-on: ${{ fromJSON(vars.MAC_RUNNER || '"xcode-27"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
