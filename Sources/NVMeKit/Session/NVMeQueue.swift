@@ -16,6 +16,7 @@ public struct NVMeCompletion: Sendable {
 public actor NVMeQueue {
     private enum State: Equatable {
         case idle
+        case connecting
         case connected
         case closed
     }
@@ -37,7 +38,12 @@ public actor NVMeQueue {
         }
     }
 
-    private final class PendingCommand {
+    private final class ReadAttempt: Sendable {}
+
+    /// Mutable state belongs exclusively to this queue. The cancellation
+    /// handler passes the identity back to the queue without inspecting it.
+    private final class PendingCommand: @unchecked Sendable {
+        var readAttempt: ReadAttempt?
         let opcode: UInt8
         /// Write data, kept so R2Ts can be answered from it.
         let writeData: Data
@@ -144,9 +150,9 @@ public actor NVMeQueue {
     /// it from IOCCSZ on the I/O queue once Identify Controller is in.
     public private(set) var inCapsuleLimit: Int
 
-    /// Maximum background H2CData sends queued ahead of a stalled socket
-    /// before closing the queue.
-    static let maxQueuedBackgroundSends = 64
+    /// Reserve one response per outstanding command, plus the send whose
+    /// bytes reached the peer before its completion callback ran.
+    private var maxQueuedBackgroundSends: Int { max(64, Int(entries)) }
     /// Minimum bytes an R2T may solicit unless it reaches the end of the write
     /// (blocks 1-byte R2T task-chain exhaustion).
     static let minR2TBytes = 512
@@ -198,11 +204,32 @@ public actor NVMeQueue {
                         keepAliveMS: UInt32) async throws -> (controllerID: UInt16, authRequired: Bool) {
         guard state == .idle else { throw NVMeConnectionError.protocolError("connect on a used queue") }
 
+        state = .connecting
+        do {
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await performConnect(host: host, subsystemNQN: subsystemNQN,
+                                                controllerID: controllerID, keepAliveMS: keepAliveMS)
+            } onCancel: {
+                // Cancellation alone does not wake a transport parked in receive().
+                Task { await self.close() }
+            }
+        } catch {
+            await close()
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    private func performConnect(host: NVMeHostIdentity, subsystemNQN: String, controllerID: UInt16,
+                                keepAliveMS: UInt32) async throws -> (UInt16, Bool) {
         var icreq = ICReqPDU()
         icreq.digests = requestDigests ? NVMeTCPDigests(header: true, data: true) : NVMeTCPDigests()
         icreq.maxR2T = 0
         try await sendRaw(serializer.serializeParts(icreq.encode()))
         let icresp = try await receiveICResp()
+        try Task.checkCancellation()
+        guard state == .connecting else { throw closeReason ?? NVMeConnectionError.closed }
         guard icresp.pfv == 0 else {
             throw await fail(.protocolError("controller wants PDU format version \(icresp.pfv), only 0 is supported"))
         }
@@ -236,18 +263,12 @@ public actor NVMeQueue {
             commandID: 0, queueID: queueID, queueEntries: entries, keepAliveMS: keepAliveMS,
             hostID: host.hostID, controllerID: controllerID,
             subsystemNQN: subsystemNQN, hostNQN: host.nqn)
-        do {
-            let completion = try await submit(sqe, data: data, expectedRead: 0, forceInCapsule: true)
-            let status = completion.cqe.status
-            guard status.isSuccess else {
-                await close(reason: .closed)
-                throw BlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: NVMeOpcode.Admin.fabrics)
-            }
-            return (UInt16(completion.cqe.dw0 & 0xFFFF), completion.cqe.dw0 >> 16 != 0)
-        } catch {
-            await close(reason: .closed)
-            throw error
+        let completion = try await submit(sqe, data: data, expectedRead: 0, forceInCapsule: true)
+        let status = completion.cqe.status
+        guard status.isSuccess else {
+            throw BlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: NVMeOpcode.Admin.fabrics)
         }
+        return (UInt16(completion.cqe.dw0 & 0xFFFF), completion.cqe.dw0 >> 16 != 0)
     }
 
     /// Synchronous-style PDU pull used only before the read loop starts.
@@ -291,17 +312,44 @@ public actor NVMeQueue {
     public func submitChecked(_ sqe: SQE, data: Data = Data(), expectedRead: Int = 0,
                               readInto: ReadBuffer.Region? = nil) async throws -> NVMeCompletion {
         let completion = try await submit(sqe, data: data, expectedRead: expectedRead, readInto: readInto)
+        return try checked(completion, opcode: sqe.opcode)
+    }
+
+    /// The deadline gate can return before its cancelled work unwinds.
+    /// Revoke this attempt's direct placement on the queue actor first.
+    func submitChecked(_ sqe: SQE, data: Data, expectedRead: Int, readInto: ReadBuffer.Region?,
+                       deadline: ContinuousClock.Instant?) async throws -> NVMeCompletion {
+        let timeout = deadline.map { ContinuousClock.now.duration(to: $0) }
+        if let timeout, timeout <= .zero { throw DeadlineError.timedOut }
+        let attempt = readInto != nil && timeout != nil ? ReadAttempt() : nil
+        do {
+            let completion = try await withDeadline(timeout) {
+                try await self.submit(sqe, data: data, expectedRead: expectedRead, readInto: readInto,
+                                      forceInCapsule: false, readAttempt: attempt)
+            }
+            return try checked(completion, opcode: sqe.opcode)
+        } catch {
+            // Before registration, submit checks cancellation on this actor.
+            // After completion, the command can no longer write to its region.
+            if let attempt, let entry = pending.first(where: { $0.value.readAttempt === attempt }) {
+                await tombstone(cid: entry.key, command: entry.value)
+            }
+            throw error
+        }
+    }
+
+    private func checked(_ completion: NVMeCompletion, opcode: UInt8) throws -> NVMeCompletion {
         let status = completion.cqe.status
-        debugLog?("NVMeQueue.\(#function) queueID=\(queueID) cid=\(completion.cqe.commandID)"
+        debugLog?("NVMeQueue.submitChecked(_:data:expectedRead:readInto:) queueID=\(queueID) cid=\(completion.cqe.commandID)"
                   + " sct=\(status.sct) sc=\(status.sc) receivedBytes=\(completion.receivedBytes)")
         guard status.isSuccess else {
-            throw BlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: sqe.opcode)
+            throw BlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: opcode)
         }
         return completion
     }
 
     private func submit(_ sqe: SQE, data: Data, expectedRead: Int, readInto: ReadBuffer.Region? = nil,
-                        forceInCapsule: Bool) async throws -> NVMeCompletion {
+                        forceInCapsule: Bool, readAttempt: ReadAttempt? = nil) async throws -> NVMeCompletion {
         try ensureOpen()
         guard expectedRead >= 0, expectedRead <= Int(UInt32.max), data.count <= Int(UInt32.max) else {
             throw NVMeConnectionError.protocolError("transfer length out of 32-bit SGL range")
@@ -338,6 +386,7 @@ public actor NVMeQueue {
             expectedRead: expectedRead,
             readInto: readInto
         )
+        command.readAttempt = readAttempt
         pending[cid] = command
 
         if let debugLog {
@@ -353,7 +402,7 @@ public actor NVMeQueue {
             let completion = try await withTaskCancellationHandler {
                 try await suspend(command.completion)
             } onCancel: {
-                Task { await self.tombstone(cid: cid) }
+                Task { await self.tombstone(cid: cid, command: command) }
             }
             debugLog?("NVMeQueue.\(#function) resumed queueID=\(queueID) cid=\(cid)"
                       + " receivedBytes=\(completion.receivedBytes)")
@@ -437,8 +486,8 @@ public actor NVMeQueue {
         waiter.complete(.success(()))
     }
 
-    private func tombstone(cid: UInt16) async {
-        guard state == .connected, let command = pending[cid], !command.terminated else { return }
+    private func tombstone(cid: UInt16, command: PendingCommand) async {
+        guard state == .connected, pending[cid] === command, !command.terminated else { return }
         // Unblock the caller now; there is no cheap Abort on NVMe-oF, and the
         // entry stays so the eventual completion is absorbed, not mistaken.
         command.terminated = true
@@ -476,9 +525,9 @@ public actor NVMeQueue {
     /// the connection exactly as an awaited one does; and one that never
     /// completes is ended, as before, by whoever closes the connection.
     private func sendWithoutWaiting(_ parts: [Data]) throws {
-        guard queuedBackgroundSends < Self.maxQueuedBackgroundSends else {
+        guard queuedBackgroundSends < maxQueuedBackgroundSends else {
             throw fatal(.pduSequenceError,
-                        "outbound H2CData send queue exceeded \(Self.maxQueuedBackgroundSends) pending sends")
+                        "outbound H2CData send queue exceeded \(maxQueuedBackgroundSends) pending sends")
         }
         queuedBackgroundSends += 1
         let previous = lastDataSend

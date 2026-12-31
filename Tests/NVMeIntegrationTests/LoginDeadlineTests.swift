@@ -58,6 +58,34 @@ struct LoginDeadlineTests {
         await fleet.shutdown()
     }
 
+    @Test func timeWaitingForTheQueueConsumesTheCommandBudget() async throws {
+        let (host, peer) = MemoryPipe.pair()
+        let queue = NVMeQueue(transport: host, queueID: 1, entries: 16,
+                              requestDigests: false, maxPDUBytes: 1 << 20)
+        let (entered, notify) = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        func holdQueue(_ queue: isolated NVMeQueue) {
+            notify.yield(())
+            _ = release.wait(timeout: .now() + 2)
+        }
+        let busy = Task { await holdQueue(queue) }
+        var events = entered.makeAsyncIterator()
+        _ = await events.next()
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(20))
+        let command = Task {
+            try await queue.submitChecked(NVMeCommands.flush(commandID: 0, nsid: 1), data: Data(),
+                                          expectedRead: 0, readInto: nil, deadline: deadline)
+        }
+        try await Task.sleep(until: deadline, clock: .continuous)
+        release.signal()
+        await busy.value
+        // An attempt with time left would reach submit and fail on this idle
+        // queue. An expired attempt must time out before touching the transport.
+        await #expect(throws: DeadlineError.timedOut) { _ = try await command.value }
+        await queue.close()
+        #expect(try await peer.receive() == nil)
+    }
+
     @Test func nvmeDiscoveryAgainstASilentPortalTimesOut() async throws {
         let silent = SilentPeers()
         await #expect(throws: DeadlineError.timedOut) {

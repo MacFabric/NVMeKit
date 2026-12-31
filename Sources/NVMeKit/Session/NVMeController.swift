@@ -61,7 +61,9 @@ public actor NVMeController {
     public private(set) var identity: IdentifyController?
     public private(set) var digests = NVMeTCPDigests()
     private var keepaliveTask: Task<Void, Never>?
-    private var activationTask: Task<Void, any Error>?
+    private var logoutsInProgress = 0
+    private var activationTask: Task<Void, Never>?
+    private var activationWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
     private var recoveryTask: Task<Void, any Error>?
     private var loggedOut = false
     /// Latched when recovery gives up: the controller is dead until an
@@ -121,17 +123,53 @@ public actor NVMeController {
     // MARK: - Lifecycle
 
     public func activate() async throws {
+        try Task.checkCancellation()
+        guard logoutsInProgress == 0 else { throw SessionError.loggedOut }
         loggedOut = false
         recoveryFailed = nil
         if !ioQueues.isEmpty { return }
-        if let existing = activationTask {
-            try await existing.value
-            return
+
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                activationWaiters[id] = continuation
+                if activationTask == nil { startActivation() }
+            }
+        } onCancel: {
+            Task { await self.cancelActivationWaiter(id) }
         }
-        let task = Task { try await self.establish() }
-        activationTask = task
-        defer { activationTask = nil }
-        try await task.value
+    }
+
+    private func cancelActivationWaiter(_ id: UUID) {
+        guard let waiter = activationWaiters.removeValue(forKey: id) else { return }
+        if activationWaiters.isEmpty { activationTask?.cancel() }
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func startActivation() {
+        activationTask = Task {
+            do {
+                try Task.checkCancellation()
+                try await establish {
+                    self.finishActivation(.success(()))
+                    self.debugLog?("NVMeController.activate finished ioQueues=\(self.ioQueues.count)")
+                }
+            } catch {
+                // A later caller may join while a cancelled attempt unwinds.
+                if Task.isCancelled, !loggedOut, !activationWaiters.isEmpty {
+                    startActivation()
+                } else {
+                    finishActivation(.failure(error))
+                }
+            }
+        }
+    }
+
+    private func finishActivation(_ result: Result<Void, any Error>) {
+        activationTask = nil
+        let waiters = activationWaiters
+        activationWaiters.removeAll()
+        for waiter in waiters.values { waiter.resume(with: result) }
     }
 
     /// Ends the controller, including a recovery or activation in progress:
@@ -139,12 +177,14 @@ public actor NVMeController {
     /// detached brought a fresh pair up afterwards — two connections and a
     /// keepalive nothing would ever stop.
     public func logout() async throws {
+        logoutsInProgress += 1
+        defer { logoutsInProgress -= 1 }
         loggedOut = true
         keepaliveTask?.cancel()
         keepaliveTask = nil
         if let activation = activationTask {
             activation.cancel()
-            _ = try? await activation.value
+            await activation.value
         }
         if let recovery = recoveryTask {
             recovery.cancel()
@@ -202,9 +242,9 @@ public actor NVMeController {
             while true {
                 let queue = try await ensureActive(kind)
                 do {
-                    let completion = try await withDeadline(policy.taskTimeout) {
-                        try await queue.submitChecked(sqe, data: data, expectedRead: expectedRead, readInto: readInto)
-                    }
+                    let deadline = policy.taskTimeout.map { ContinuousClock.now.advanced(by: $0) }
+                    let completion = try await queue.submitChecked(
+                        sqe, data: data, expectedRead: expectedRead, readInto: readInto, deadline: deadline)
                     debugLog?("NVMeController.\(#function) finished queue=\(kind) attempt=\(attempt + 1)"
                               + " connection=\(completion.connectionID?.uuidString ?? "-") cid=\(completion.cqe.commandID)"
                               + " receivedBytes=\(completion.receivedBytes)")
@@ -375,7 +415,7 @@ public actor NVMeController {
         return (controllerID, cap)
     }
 
-    private func establish() async throws {
+    private func establish(onReady: () -> Void = {}) async throws {
         let adminQueue = NVMeQueue(
             transport: try await makeTransport(), queueID: 0, entries: config.adminQueueEntries,
             requestDigests: config.requestDigests, maxPDUBytes: Self.adminPDULimit, debugLog: debugLog)
@@ -436,6 +476,7 @@ public actor NVMeController {
                 }
                 // Logged out while this bring-up was under way: queues
                 // installed now would have nobody to take them down.
+                try Task.checkCancellation()
                 guard !loggedOut else { throw SessionError.loggedOut }
             } catch {
                 for queue in opened { await queue.close() }
@@ -447,6 +488,8 @@ public actor NVMeController {
             startKeepalive(on: adminQueue)
             watchForClose(of: adminQueue)
             for queue in opened { watchForClose(of: queue) }
+            // Publish the result in the same actor turn as the queues.
+            onReady()
         } catch {
             await adminQueue.close()
             throw error
